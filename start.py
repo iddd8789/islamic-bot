@@ -57,6 +57,48 @@ SELFTEST_URLS = {
     "v2": "https://www.tiktok.com/@kenanthompson/video/7358651218740137259",
 }
 
+PROBE_URL = "https://www.tiktok.com/@jimmycarr/video/7466171907583364384"
+
+def _probe():
+    """يجرب كل طرق الوصول لتيك توك من IP السيرفر ويرجع النتيجة لكل طريقة."""
+    import urllib.request, urllib.parse
+    from urllib.error import HTTPError
+    full = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.tikwm.com/",
+        "Origin": "https://www.tikwm.com",
+        "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty", "sec-fetch-mode": "cors", "sec-fetch-site": "same-origin",
+    }
+    minimal = {"User-Agent": full["User-Agent"], "Referer": "https://www.tikwm.com/"}
+    q = urllib.parse.quote(PROBE_URL, safe="")
+    tik = "https://www.tikwm.com/api/?url=%s&hd=1" % q
+    tests = {
+        "tikwm_full": (tik, full, None),
+        "tikwm_min": (tik, minimal, None),
+        "tikwm_post": ("https://www.tikwm.com/api/", full, urllib.parse.urlencode({"url": PROBE_URL, "hd": "1"}).encode()),
+        "allorigins": ("https://api.allorigins.win/raw?url=%s" % urllib.parse.quote(tik, safe=""), {"User-Agent": full["User-Agent"]}, None),
+        "corsproxy": ("https://corsproxy.io/?%s" % urllib.parse.quote(tik, safe=""), {"User-Agent": full["User-Agent"]}, None),
+        "jina": ("https://r.jina.ai/%s" % tik, {"User-Agent": full["User-Agent"]}, None),
+    }
+    out = {}
+    for name, (url, hdrs, data) in tests.items():
+        t0 = time.time()
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(url, headers=hdrs, data=data), timeout=40)
+            body = r.read()
+            ok = b'"code":0' in body or b'"code": 0' in body
+            out[name] = {"http": r.status, "ok": ok, "secs": round(time.time() - t0, 1), "head": body[:120].decode("utf-8", "replace")}
+        except HTTPError as e:
+            out[name] = {"http": e.code, "ok": False, "secs": round(time.time() - t0, 1), "head": e.read()[:120].decode("utf-8", "replace")}
+        except Exception as e:
+            out[name] = {"err": str(e)[:150], "secs": round(time.time() - t0, 1)}
+    return out
+
 def _selftest(which="v1"):
     """تشخيص: يجرب تحميل فيديو تيك توك من IP السيرفر ويرجع النتيجة."""
     import tempfile, json as _json
@@ -86,7 +128,8 @@ class H(BaseHTTPRequestHandler):
                 q = parse_qs(urlparse(self.path).query)
                 if not key or q.get("k", [""])[0] != key:
                     self.send_response(404); self.end_headers(); self.wfile.write(b"nope"); return
-                body = json.dumps(_selftest(q.get("which", ["v1"])[0])).encode()
+                w = q.get("which", ["v1"])[0]
+                body = json.dumps(_probe() if w == "probe" else _selftest(w)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers(); self.wfile.write(body); return
