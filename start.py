@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
 log = logging.getLogger("wrapper"); logging.basicConfig(level=logging.INFO, format="%(asctime)s wrapper %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # keep bot tokens out of request logs
 DB = os.environ.setdefault("DB_PATH", "/tmp/bot.db")
 DB2 = os.environ.setdefault("TASKS_DB_PATH", "/tmp/tasks.db")
 REPO = os.environ.get("BACKUP_REPO", "")          # e.g. git@github.com:iddd8789/islamic-bot-data.git

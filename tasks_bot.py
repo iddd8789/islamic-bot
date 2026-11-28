@@ -12,6 +12,7 @@ from telegram.ext import (Application, CommandHandler, MessageHandler,
 
 log = logging.getLogger("tasks_bot")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s tasks %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # keep the token out of request logs
 
 TOKEN = os.environ.get("TASKS_BOT_TOKEN", "").strip()
 DB = os.environ.get("TASKS_DB_PATH", "/tmp/tasks.db")
