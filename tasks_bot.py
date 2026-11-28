@@ -565,12 +565,82 @@ async def bedtime(ctx: ContextTypes.DEFAULT_TYPE):
         try: await ctx.bot.send_message(int(o), _report("bedtime"))
         except Exception as e: log.info("bedtime error: %s", e)
 
+# ---------------- slash commands ----------------
+COMMANDS = [
+    ("start", "ابدأ وشوف مهام النهارده"),
+    ("help", "قايمة الأوامر"),
+    ("tasks", "مهامي اللي لسه"),
+    ("add", "إضافة مهمة (/add اذاكر بكره الساعه 8)"),
+    ("reminders", "التذكيرات الجاية"),
+    ("goals", "أهدافي"),
+    ("calendar", "التقويم الشهري"),
+    ("stats", "إنجازاتي"),
+    ("report", "تقرير اليوم"),
+]
+
+async def cmd_help(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    await update.message.reply_text("📖 الأوامر:\n\n" + "\n".join(f"/{c} — {d}" for c, d in COMMANDS), reply_markup=MAIN_KB)
+
+async def cmd_tasks(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    m, kb = list_msg("task"); await update.message.reply_text(m, reply_markup=kb)
+
+async def cmd_reminders(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    m, kb = list_msg("reminder"); await update.message.reply_text(m, reply_markup=kb)
+
+async def cmd_goals(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    m, kb = goals_msg(); await update.message.reply_text(m, reply_markup=kb)
+
+async def cmd_stats(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    await update.message.reply_text(stats_msg())
+
+async def cmd_calendar(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    n = datetime.now(TZ)
+    await update.message.reply_text("📅 التقويم الشهري:", reply_markup=cal_kb(n.year, n.month))
+
+async def cmd_report(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    await update.message.reply_text(_report("daily"))
+
+async def cmd_add(update, ctx):
+    if not owner_ok(update): await guard(update); return
+    arg = " ".join(ctx.args).strip() if ctx.args else ""
+    if arg:
+        parsed = parse_natural(arg)
+        if parsed:
+            title, due, rec = parsed
+            i = add_task(title, int(due.timestamp()), rec, "task")
+            await update.message.reply_text(
+                f"تمام ✅ سجلتها!\n📝 {title}\n⏰ {fmt_due(int(due.timestamp()))}\nهنبهك في معادها 👌", reply_markup=MAIN_KB)
+            return
+        ctx.user_data["new_name"] = arg; ctx.user_data["new_kind"] = "task"; ctx.user_data["awaiting"] = "task_date"
+        await update.message.reply_text(f"تمام ✅ «{arg}»\n📅 عايزها امتى؟", reply_markup=date_kb()); return
+    ctx.user_data["awaiting"] = "task_name"
+    await update.message.reply_text("📝 اكتب اسم المهمة:")
+
+async def post_init(app):
+    try:
+        from telegram import BotCommand
+        await app.bot.set_my_commands([BotCommand(c, d) for c, d in COMMANDS])
+        from telegram import MenuButtonCommands
+        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as e:
+        log.info("set_my_commands error: %s", e)
+
 def main():
     if not TOKEN:
         log.info("TASKS_BOT_TOKEN not set: tasks bot disabled"); return
     init_db()
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
+    for _n, _f in (("help", cmd_help), ("tasks", cmd_tasks), ("add", cmd_add), ("reminders", cmd_reminders),
+                   ("goals", cmd_goals), ("calendar", cmd_calendar), ("stats", cmd_stats), ("report", cmd_report)):
+        app.add_handler(CommandHandler(_n, _f))
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     jq = app.job_queue
