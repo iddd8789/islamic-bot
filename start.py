@@ -8,6 +8,7 @@ from urllib.request import urlopen
 
 log = logging.getLogger("wrapper"); logging.basicConfig(level=logging.INFO, format="%(asctime)s wrapper %(message)s")
 DB = os.environ.setdefault("DB_PATH", "/tmp/bot.db")
+DB2 = os.environ.setdefault("TASKS_DB_PATH", "/tmp/tasks.db")
 REPO = os.environ.get("BACKUP_REPO", "")          # e.g. git@github.com:iddd8789/islamic-bot-data.git
 KEY = os.environ.get("BACKUP_SSH_KEY", "")
 WD = "/tmp/data"; last_hash = None
@@ -31,16 +32,24 @@ def restore():
     if os.path.exists(src) and not os.path.exists(DB):
         shutil.copy(src, DB); log.info("restored bot.db (%d bytes)", os.path.getsize(DB))
     else: log.info("no backup to restore (fresh start)")
+    src2 = os.path.join(WD, "tasks.db")
+    if os.path.exists(src2) and not os.path.exists(DB2):
+        shutil.copy(src2, DB2); log.info("restored tasks.db (%d bytes)", os.path.getsize(src2))
 
 def backup():
     global last_hash
-    if not os.path.exists(DB) or not os.path.isdir(WD): return
-    tmp = os.path.join(WD, "bot.db.tmp")
-    src = sqlite3.connect(DB); dst = sqlite3.connect(tmp); src.backup(dst); dst.close(); src.close()
-    h = hashlib.sha256(open(tmp, "rb").read()).hexdigest()
-    if h == last_hash: os.remove(tmp); return
-    os.replace(tmp, os.path.join(WD, "bot.db"))
-    sh("git", "-C", WD, "add", "bot.db")
+    if not os.path.isdir(WD): return
+    if not (os.path.exists(DB) or os.path.exists(DB2)): return
+    added, hsh = [], hashlib.sha256()
+    for dbp, name in ((DB, "bot.db"), (DB2, "tasks.db")):
+        if not os.path.exists(dbp): continue
+        tmp = os.path.join(WD, name + ".tmp")
+        src = sqlite3.connect(dbp); dst = sqlite3.connect(tmp); src.backup(dst); dst.close(); src.close()
+        hsh.update(open(tmp, "rb").read())
+        os.replace(tmp, os.path.join(WD, name)); added.append(name)
+    h = hsh.hexdigest()
+    if h == last_hash: return
+    sh("git", "-C", WD, "add", *added)
     sh("git", "-C", WD, "commit", "--amend", "-m", "backup", "--allow-empty") if sh("git", "-C", WD, "rev-parse", "HEAD").returncode == 0 else sh("git", "-C", WD, "commit", "-m", "backup")
     r = sh("git", "-C", WD, "push", "-f", "origin", "HEAD:main")
     if r.returncode == 0: last_hash = h; log.info("backup pushed")
@@ -139,21 +148,27 @@ class H(BaseHTTPRequestHandler):
     do_HEAD = do_GET
     def log_message(self, *a): pass
 
-def tiktok_supervisor():
-    tok = os.environ.get("TIKTOK_BOT_TOKEN", "").strip()
+def _child_supervisor(env_name, script_name, label):
+    tok = os.environ.get(env_name, "").strip()
     if not tok:
-        log.info("TIKTOK_BOT_TOKEN not set: tiktok bot disabled")
+        log.info("%s not set: %s bot disabled", env_name, label)
         return
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tiktok_bot.py")
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), script_name)
     while True:
         try:
             p = subprocess.Popen([sys.executable, "-u", script])
-            log.info("tiktok bot started pid=%s", p.pid)
+            log.info("%s bot started pid=%s", label, p.pid)
             p.wait()
-            log.info("tiktok bot exited rc=%s, restarting in 10s", p.returncode)
+            log.info("%s bot exited rc=%s, restarting in 10s", label, p.returncode)
         except Exception as e:
-            log.info("tiktok bot spawn error: %s", e)
+            log.info("%s bot spawn error: %s", label, e)
         time.sleep(10)
+
+def tiktok_supervisor():
+    _child_supervisor("TIKTOK_BOT_TOKEN", "tiktok_bot.py", "tiktok")
+
+def tasks_supervisor():
+    _child_supervisor("TASKS_BOT_TOKEN", "tasks_bot.py", "tasks")
 
 def ping_loop():
     url = os.environ.get("RENDER_EXTERNAL_URL")
@@ -171,6 +186,7 @@ if __name__ == "__main__":
     threading.Thread(target=ping_loop, daemon=True).start()
     if git_ok: threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=tiktok_supervisor, daemon=True).start()
+    threading.Thread(target=tasks_supervisor, daemon=True).start()
     here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
     try:
         runpy.run_path(os.path.join(here, "bot.py"), run_name="__main__")
