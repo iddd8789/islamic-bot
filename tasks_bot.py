@@ -54,13 +54,25 @@ def init_db():
       recur TEXT DEFAULT 'none',         -- none | daily | weekly
       status TEXT DEFAULT 'pending',     -- pending | done
       created_ts INTEGER, done_ts INTEGER,
-      alerted INTEGER DEFAULT 0, overdue_alerted INTEGER DEFAULT 0);
+      alerted INTEGER DEFAULT 0, overdue_alerted INTEGER DEFAULT 0, user_id INTEGER);
     CREATE TABLE IF NOT EXISTS goals(
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL, target INTEGER DEFAULT 1, progress INTEGER DEFAULT 0,
       period TEXT DEFAULT 'week',        -- week | month
-      status TEXT DEFAULT 'active', created_ts INTEGER);
+      status TEXT DEFAULT 'active', created_ts INTEGER, user_id INTEGER);
+    CREATE TABLE IF NOT EXISTS users(uid INTEGER PRIMARY KEY, name TEXT, joined_ts INTEGER);
     """)
+    for t in ("tasks", "goals"):
+        cols = [r["name"] for r in c.execute(f"PRAGMA table_info({t})")]
+        if "user_id" not in cols:
+            c.execute(f"ALTER TABLE {t} ADD COLUMN user_id INTEGER")
+    o = c.execute("SELECT v FROM meta WHERE k='owner_id'").fetchone()
+    if o:  # legacy rows belong to the owner
+        c.execute("UPDATE tasks SET user_id=? WHERE user_id IS NULL", (int(o["v"]),))
+        c.execute("UPDATE goals SET user_id=? WHERE user_id IS NULL", (int(o["v"]),))
+        c.execute("INSERT OR IGNORE INTO users(uid,name,joined_ts) VALUES(?,?,?)", (int(o["v"]), "", int(_time.time())))
+    c.execute("CREATE INDEX IF NOT EXISTS ix_tasks_user ON tasks(user_id, status)")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_goals_user ON goals(user_id)")
     c.commit(); c.close()
 
 def get_meta(k):
@@ -71,14 +83,14 @@ def set_meta(k, v):
     c = db(); c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, str(v)))
     c.commit(); c.close()
 
-def add_task(name, due_ts, recur="none", kind="task"):
+def add_task(uid, name, due_ts, recur="none", kind="task"):
     c = db()
-    cur = c.execute("INSERT INTO tasks(kind,name,due_ts,recur,created_ts) VALUES(?,?,?,?,?)",
-                    (kind, name, due_ts, recur, int(now_utc())))
+    cur = c.execute("INSERT INTO tasks(kind,name,due_ts,recur,created_ts,user_id) VALUES(?,?,?,?,?,?)",
+                    (kind, name, due_ts, recur, int(now_utc()), uid))
     i = cur.lastrowid; c.commit(); c.close(); return i
 
-def get_task(i):
-    c = db(); r = c.execute("SELECT * FROM tasks WHERE id=?", (i,)).fetchone(); c.close(); return r
+def get_task(uid, i):
+    c = db(); r = c.execute("SELECT * FROM tasks WHERE id=? AND user_id=?", (i, uid)).fetchone(); c.close(); return r
 
 def now_utc(): return _time.time()
 
@@ -180,10 +192,10 @@ def tasks_kb(rows):
                        InlineKeyboardButton("🗑", callback_data=f"x:{r['id']}")])
     return InlineKeyboardMarkup(kb) if kb else None
 
-def list_msg(kind):
+def list_msg(uid, kind):
     c = db()
-    rows = c.execute("SELECT * FROM tasks WHERE kind=? AND status='pending' ORDER BY due_ts IS NULL, due_ts LIMIT 20",
-                     (kind,)).fetchall()
+    rows = c.execute("SELECT * FROM tasks WHERE user_id=? AND kind=? AND status='pending' ORDER BY due_ts IS NULL, due_ts LIMIT 20",
+                     (uid, kind)).fetchall()
     c.close()
     label = "مهامك اللي لسه مخلصتهاش 📝" if kind == "task" else "تذكيراتك الجاية ⏰"
     if not rows:
@@ -191,12 +203,12 @@ def list_msg(kind):
                 else "مفيش تذكيرات جاية 😌"), None
     return f"{label} ({len(rows)}):", tasks_kb(rows)
 
-def today_text():
+def today_text(uid):
     c = db()
     start = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     end = start + timedelta(days=1)
-    rows = c.execute("SELECT * FROM tasks WHERE due_ts>=? AND due_ts<? ORDER BY due_ts",
-                     (int(start.timestamp()), int(end.timestamp()))).fetchall()
+    rows = c.execute("SELECT * FROM tasks WHERE user_id=? AND due_ts>=? AND due_ts<? ORDER BY due_ts",
+                     (uid, int(start.timestamp()), int(end.timestamp()))).fetchall()
     c.close()
     if not rows: return "📌 مهام اليوم: مفيش حاجة النهارده 😌"
     lines = ["📌 مهام اليوم:"]
@@ -207,9 +219,9 @@ def today_text():
         lines.append(f"• {r['name']} — {t.hour%12 or 12}:{t.minute:02d} {suff} [{st}]")
     return "\n".join(lines)
 
-def goals_msg():
+def goals_msg(uid):
     c = db()
-    rows = c.execute("SELECT * FROM goals WHERE status='active'").fetchall()
+    rows = c.execute("SELECT * FROM goals WHERE user_id=? AND status='active'", (uid,)).fetchall()
     c.close()
     kb = []
     if not rows:
@@ -226,26 +238,26 @@ def goals_msg():
     kb.append([InlineKeyboardButton("➕ هدف جديد", callback_data="gnew")])
     return "\n".join(lines), InlineKeyboardMarkup(kb)
 
-def stats_msg():
+def stats_msg(uid):
     c = db(); now = datetime.now(TZ)
     day0 = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
     week0 = int((now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
     mon0 = int(now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
-    td = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND done_ts>=?", (day0,)).fetchone()["n"]
-    wk = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND done_ts>=?", (week0,)).fetchone()["n"]
-    mo = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND done_ts>=?", (mon0,)).fetchone()["n"]
-    tot = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done'").fetchone()["n"]
-    pend = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='pending'").fetchone()["n"]
+    td = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND user_id=? AND done_ts>=?", (uid, day0,)).fetchone()["n"]
+    wk = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND user_id=? AND done_ts>=?", (uid, week0,)).fetchone()["n"]
+    mo = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND user_id=? AND done_ts>=?", (uid, mon0,)).fetchone()["n"]
+    tot = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='done' AND user_id=?", (uid,)).fetchone()["n"]
+    pend = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='pending' AND user_id=?", (uid,)).fetchone()["n"]
     c.close()
     return (f"📊 إنجازاتك:\n\nاليوم: {td} ✅\nالأسبوع ده: {wk} ✅\nالشهر ده: {mo} ✅\n"
             f"المجموع كله: {tot} 🏆\nلسه مخلصتهاش: {pend} ⏳\n\n{random.choice(MOTIV) if td else 'يلا بينا نخلص أول مهمة 💪'}")
 
-def cal_kb(year, month):
+def cal_kb(uid, year, month):
     c = db()
     start = datetime(year, month, 1, tzinfo=TZ)
     end = (datetime(year + (month == 12), month % 12 + 1, 1, tzinfo=TZ))
-    rows = c.execute("SELECT due_ts FROM tasks WHERE due_ts>=? AND due_ts<?",
-                     (int(start.timestamp()), int(end.timestamp()))).fetchall()
+    rows = c.execute("SELECT due_ts FROM tasks WHERE user_id=? AND due_ts>=? AND due_ts<?",
+                     (uid, int(start.timestamp()), int(end.timestamp()))).fetchall()
     c.close()
     counts = {}
     for r in rows:
@@ -268,12 +280,12 @@ def cal_kb(year, month):
                InlineKeyboardButton("التالي ›", callback_data=f"cal:{ny}-{nm:02d}")])
     return InlineKeyboardMarkup(kb)
 
-def day_msg(ds):
+def day_msg(uid, ds):
     y, m, d = map(int, ds.split("-"))
     start = datetime(y, m, d, tzinfo=TZ); end = start + timedelta(days=1)
     c = db()
-    rows = c.execute("SELECT * FROM tasks WHERE due_ts>=? AND due_ts<? ORDER BY due_ts",
-                     (int(start.timestamp()), int(end.timestamp()))).fetchall()
+    rows = c.execute("SELECT * FROM tasks WHERE user_id=? AND due_ts>=? AND due_ts<? ORDER BY due_ts",
+                     (uid, int(start.timestamp()), int(end.timestamp()))).fetchall()
     c.close()
     if not rows: return f"📅 {d} {AR_MONTHS[m-1]}: مفيش مهام", None
     return f"📅 مهام {d} {AR_MONTHS[m-1]}:", tasks_kb(rows)
@@ -307,15 +319,25 @@ def rec_kb():
 
 # ---------------- auth ----------------
 def owner_ok(update: Update):
-    uid = update.effective_user.id
-    o = get_meta("owner_id")
-    if o is None:
-        set_meta("owner_id", uid); set_meta("owner_name", update.effective_user.first_name or "")
-        return True
-    return str(uid) == o
+    """Open to everyone: registers the user and returns True. All data is keyed by the Telegram user id."""
+    u = update.effective_user
+    if u is None or u.is_bot: return False
+    c = db()
+    if c.execute("SELECT v FROM meta WHERE k='owner_id'").fetchone() is None:
+        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('owner_id',?)", (str(u.id),))
+        c.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('owner_name',?)", (u.first_name or "",))
+    c.execute("INSERT OR IGNORE INTO users(uid,name,joined_ts) VALUES(?,?,?)", (u.id, u.first_name or "", int(now_utc())))
+    c.commit(); c.close()
+    return True
+
+def is_admin(update: Update):
+    u = update.effective_user
+    return u is not None and str(u.id) == get_meta("owner_id")
+
+def U(update: Update): return update.effective_user.id
 
 async def guard(update: Update):
-    await update.effective_message.reply_text("🔒 البوت ده خاص بصاحبه، ممنوع لغيره.")
+    await update.effective_message.reply_text("🔒 مش متاح.")
 
 # ---------------- handlers ----------------
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -327,7 +349,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "• 🔔 أو اكتبلي عادي: «فكرني بكره اذاكر الساعه 8»\n"
         "• ✅ خلصت / ⏳ لسه مع كل تنبيه\n"
         "• 🎯 أهداف أسبوعية وشهرية، 📅 تقويم، 📊 تقرير يومي، 🌙 ملخص قبل النوم\n\n"
-        + today_text(), reply_markup=MAIN_KB)
+        + today_text(U(update)), reply_markup=MAIN_KB)
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not owner_ok(update):
@@ -362,23 +384,23 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.user_data["awaiting"] = "reminder_name"
         await update.message.reply_text("🔔 عايز أفتكرك بإيه؟ اكتب الكلام:"); return
     if txt == "📝 مهامي":
-        m, kb = list_msg("task"); await update.message.reply_text(m, reply_markup=kb); return
+        m, kb = list_msg(U(update), "task"); await update.message.reply_text(m, reply_markup=kb); return
     if txt == "⏰ التذكيرات":
-        m, kb = list_msg("reminder"); await update.message.reply_text(m, reply_markup=kb); return
+        m, kb = list_msg(U(update), "reminder"); await update.message.reply_text(m, reply_markup=kb); return
     if txt == "🎯 أهدافي":
-        m, kb = goals_msg(); await update.message.reply_text(m, reply_markup=kb); return
+        m, kb = goals_msg(U(update)); await update.message.reply_text(m, reply_markup=kb); return
     if txt == "📊 إنجازاتي":
-        await update.message.reply_text(stats_msg()); return
+        await update.message.reply_text(stats_msg(U(update))); return
     if txt == "📅 التقويم":
         n = datetime.now(TZ)
-        await update.message.reply_text("📅 التقويم الشهري:", reply_markup=cal_kb(n.year, n.month)); return
+        await update.message.reply_text("📅 التقويم الشهري:", reply_markup=cal_kb(U(update), n.year, n.month)); return
 
     # natural language: فكرني ...
     parsed = parse_natural(txt)
     if parsed:
         title, due, rec = parsed
         kind = "reminder" if re.match(r"^(فكرني|فكريني|ذكرني|ذكريني)", norm(txt)) else "task"
-        i = add_task(title, int(due.timestamp()), rec, kind)
+        i = add_task(U(update), title, int(due.timestamp()), rec, kind)
         await update.message.reply_text(
             f"تمام ✅ سجلتها!\n{'🔔' if kind=='reminder' else '📝'} {title}\n⏰ {fmt_due(int(due.timestamp()))}\nهنبهك في معادها 👌",
             reply_markup=MAIN_KB)
@@ -415,22 +437,22 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         name = ctx.user_data.get("new_name", "مهمة")
         kind = ctx.user_data.get("new_kind", "task")
         due = ctx.user_data.get("new_due")
-        add_task(name, due, rec, kind)
+        add_task(U(update), name, due, rec, kind)
         ctx.user_data.clear()
         rtxt = {"none":"", "daily":"\n🔁 بتتكرر كل يوم", "weekly":"\n🔁 بتتكرر كل أسبوع"}[rec]
         await q.edit_message_text(f"تمام ✅ اتحفظت!\n📝 {name}\n⏰ {fmt_due(due)}{rtxt}")
-        await q.message.reply_text(today_text(), reply_markup=MAIN_KB); return
+        await q.message.reply_text(today_text(U(update)), reply_markup=MAIN_KB); return
 
     if data.startswith("d:"):
-        i = int(data[2:]); r = get_task(i)
+        i = int(data[2:]); r = get_task(U(update), i)
         if not r: await q.edit_message_text("المهمة دي مش موجودة 🤷"); return
-        c = db(); c.execute("UPDATE tasks SET status='done', done_ts=? WHERE id=?", (int(now_utc()), i))
+        c = db(); c.execute("UPDATE tasks SET status='done', done_ts=? WHERE id=? AND user_id=?", (int(now_utc()), i, U(update)))
         c.commit(); c.close()
         if r["recur"] != "none" and r["due_ts"]:
             step = timedelta(days=1 if r["recur"] == "daily" else 7)
             nxt = datetime.fromtimestamp(r["due_ts"], TZ) + step
             while nxt.timestamp() < now_utc(): nxt += step
-            add_task(r["name"], int(nxt.timestamp()), r["recur"], r["kind"])
+            add_task(U(update), r["name"], int(nxt.timestamp()), r["recur"], r["kind"])
         await q.edit_message_text(f"✅ خلصت: {r['name']}")
         await q.message.reply_text(random.choice(MOTIV))
         # progress in active goals? manual only
@@ -452,13 +474,14 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             due = datetime.fromtimestamp(now_utc(), TZ) + timedelta(minutes=int(v))
         c = db()
-        c.execute("UPDATE tasks SET due_ts=?, alerted=0, overdue_alerted=0 WHERE id=?", (int(due.timestamp()), i))
+        c.execute("UPDATE tasks SET due_ts=?, alerted=0, overdue_alerted=0 WHERE id=? AND user_id=?", (int(due.timestamp()), i, U(update)))
         c.commit(); c.close()
         await q.edit_message_text(f"⏳ اتأجلت لـ {fmt_due(int(due.timestamp()))} 👌"); return
 
     if data.startswith("x:"):
-        i = int(data[2:]); r = get_task(i)
-        c = db(); c.execute("DELETE FROM tasks WHERE id=?", (i,)); c.commit(); c.close()
+        i = int(data[2:]); r = get_task(U(update), i)
+        if not r: await q.edit_message_text("المهمة دي مش موجودة 🤷"); return
+        c = db(); c.execute("DELETE FROM tasks WHERE id=? AND user_id=?", (i, U(update))); c.commit(); c.close()
         await q.edit_message_text(f"🗑 اتمسحت: {r['name'] if r else ''}"); return
 
     if data == "gnew":
@@ -468,45 +491,43 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data.startswith("gp:"):
         per = data[3:]
         c = db()
-        c.execute("INSERT INTO goals(name,target,period,created_ts) VALUES(?,?,?,?)",
-                  (ctx.user_data.get("goal_name", "هدف"), ctx.user_data.get("goal_target", 1), per, int(now_utc())))
+        c.execute("INSERT INTO goals(name,target,period,created_ts,user_id) VALUES(?,?,?,?,?)",
+                  (ctx.user_data.get("goal_name", "هدف"), ctx.user_data.get("goal_target", 1), per, int(now_utc()), U(update)))
         c.commit(); c.close(); ctx.user_data.clear()
-        m, kb = goals_msg(); await q.edit_message_text(f"تمام ✅ الهدف اتحفظ!\n\n{m}", reply_markup=kb); return
+        m, kb = goals_msg(U(update)); await q.edit_message_text(f"تمام ✅ الهدف اتحفظ!\n\n{m}", reply_markup=kb); return
 
     if data.startswith("g+:"):
         i = int(data[3:])
         c = db()
-        c.execute("UPDATE goals SET progress=progress+1 WHERE id=?", (i,))
-        g = c.execute("SELECT * FROM goals WHERE id=?", (i,)).fetchone()
+        c.execute("UPDATE goals SET progress=progress+1 WHERE id=? AND user_id=?", (i, U(update)))
+        g = c.execute("SELECT * FROM goals WHERE id=? AND user_id=?", (i, U(update))).fetchone()
         if g and g["progress"] >= g["target"]:
-            c.execute("UPDATE goals SET status='done' WHERE id=?", (i,))
+            c.execute("UPDATE goals SET status='done' WHERE id=? AND user_id=?", (i, U(update)))
         c.commit(); c.close()
         if g and g["progress"] >= g["target"]:
             await q.edit_message_text(f"🏆 مبروووك! خلصت هدف «{g['name']}» كامل!\n{random.choice(MOTIV)}")
         else:
-            m, kb = goals_msg(); await q.edit_message_text(m, reply_markup=kb)
+            m, kb = goals_msg(U(update)); await q.edit_message_text(m, reply_markup=kb)
         return
 
     if data.startswith("gx:"):
         i = int(data[3:])
-        c = db(); c.execute("DELETE FROM goals WHERE id=?", (i,)); c.commit(); c.close()
-        m, kb = goals_msg(); await q.edit_message_text(m, reply_markup=kb); return
+        c = db(); c.execute("DELETE FROM goals WHERE id=? AND user_id=?", (i, U(update))); c.commit(); c.close()
+        m, kb = goals_msg(U(update)); await q.edit_message_text(m, reply_markup=kb); return
 
     if data.startswith("cal:"):
         y, m = map(int, data[4:].split("-"))
-        await q.edit_message_text("📅 التقويم الشهري:", reply_markup=cal_kb(y, m)); return
+        await q.edit_message_text("📅 التقويم الشهري:", reply_markup=cal_kb(U(update), y, m)); return
 
     if data.startswith("day:"):
-        m, kb = day_msg(data[4:])
+        m, kb = day_msg(U(update), data[4:])
         await q.edit_message_text(m, reply_markup=kb); return
 
 # ---------------- jobs ----------------
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
-    o = get_meta("owner_id")
-    if not o: return
-    chat_id = int(o); now = now_utc()
+    now = now_utc()
     c = db()
-    due = c.execute("SELECT * FROM tasks WHERE status='pending' AND due_ts IS NOT NULL AND due_ts<=? AND alerted=0",
+    due = c.execute("SELECT * FROM tasks WHERE status='pending' AND due_ts IS NOT NULL AND due_ts<=? AND alerted=0 AND user_id IS NOT NULL",
                     (now,)).fetchall()
     for r in due:
         kb = InlineKeyboardMarkup([[
@@ -514,11 +535,11 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("⏳ لسه", callback_data=f"s:{r['id']}")]])
         emo = "🔔" if r["kind"] == "reminder" else "⏰"
         try:
-            await ctx.bot.send_message(chat_id, f"{emo} جه الوقت!\n\n📝 {r['name']}\nخلصتها؟ 👇", reply_markup=kb)
+            await ctx.bot.send_message(r["user_id"], f"{emo} جه الوقت!\n\n📝 {r['name']}\nخلصتها؟ 👇", reply_markup=kb)
         except Exception as e:
             log.info("alert send error: %s", e)
         c.execute("UPDATE tasks SET alerted=1 WHERE id=?", (r["id"],))
-    over = c.execute("""SELECT * FROM tasks WHERE status='pending' AND due_ts IS NOT NULL
+    over = c.execute("""SELECT * FROM tasks WHERE status='pending' AND due_ts IS NOT NULL AND user_id IS NOT NULL
                         AND due_ts<? AND overdue_alerted=0""", (now - 2 * 3600,)).fetchall()
     for r in over:
         kb = InlineKeyboardMarkup([[
@@ -526,20 +547,20 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("⏳ أجلها", callback_data=f"s:{r['id']}"),
             InlineKeyboardButton("🗑 امسحها", callback_data=f"x:{r['id']}")]])
         try:
-            await ctx.bot.send_message(chat_id,
+            await ctx.bot.send_message(r["user_id"],
                 f"🚨 المهمة «{r['name']}» عدى ميعادها ولسه مخلصتهاش!\nيلا لسه في وقت 💪", reply_markup=kb)
         except Exception as e:
             log.info("overdue send error: %s", e)
         c.execute("UPDATE tasks SET overdue_alerted=1 WHERE id=?", (r["id"],))
     c.commit(); c.close()
 
-def _report(kind):
+def _report(uid, kind):
     now = datetime.now(TZ)
     start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
     end = int((datetime.fromtimestamp(start, TZ) + timedelta(days=1)).timestamp())
     c = db()
-    rows = c.execute("SELECT * FROM tasks WHERE due_ts>=? AND due_ts<?", (start, end)).fetchall()
-    late = c.execute("SELECT COUNT(*) n FROM tasks WHERE status='pending' AND due_ts<?", (start,)).fetchone()["n"]
+    rows = c.execute("SELECT * FROM tasks WHERE user_id=? AND due_ts>=? AND due_ts<?", (uid, start, end)).fetchall()
+    late = c.execute("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND status='pending' AND due_ts<?", (uid, start)).fetchone()["n"]
     c.close()
     done = [r for r in rows if r["status"] == "done"]; pend = [r for r in rows if r["status"] == "pending"]
     if kind == "daily":
@@ -553,16 +574,19 @@ def _report(kind):
         msg += "\n\nتصبح على خير 😴 بكره يوم جديد 🌅"
     return msg
 
+def _active_users():
+    c = db()
+    ids = [r["uid"] for r in c.execute("SELECT uid FROM users")]
+    c.close(); return ids
+
 async def daily_report(ctx: ContextTypes.DEFAULT_TYPE):
-    o = get_meta("owner_id")
-    if o:
-        try: await ctx.bot.send_message(int(o), _report("daily"))
+    for uid in _active_users():  # each user gets only their own report
+        try: await ctx.bot.send_message(uid, _report(uid, "daily"))
         except Exception as e: log.info("daily report error: %s", e)
 
 async def bedtime(ctx: ContextTypes.DEFAULT_TYPE):
-    o = get_meta("owner_id")
-    if o:
-        try: await ctx.bot.send_message(int(o), _report("bedtime"))
+    for uid in _active_users():
+        try: await ctx.bot.send_message(uid, _report(uid, "bedtime"))
         except Exception as e: log.info("bedtime error: %s", e)
 
 # ---------------- slash commands ----------------
@@ -584,28 +608,28 @@ async def cmd_help(update, ctx):
 
 async def cmd_tasks(update, ctx):
     if not owner_ok(update): await guard(update); return
-    m, kb = list_msg("task"); await update.message.reply_text(m, reply_markup=kb)
+    m, kb = list_msg(U(update), "task"); await update.message.reply_text(m, reply_markup=kb)
 
 async def cmd_reminders(update, ctx):
     if not owner_ok(update): await guard(update); return
-    m, kb = list_msg("reminder"); await update.message.reply_text(m, reply_markup=kb)
+    m, kb = list_msg(U(update), "reminder"); await update.message.reply_text(m, reply_markup=kb)
 
 async def cmd_goals(update, ctx):
     if not owner_ok(update): await guard(update); return
-    m, kb = goals_msg(); await update.message.reply_text(m, reply_markup=kb)
+    m, kb = goals_msg(U(update)); await update.message.reply_text(m, reply_markup=kb)
 
 async def cmd_stats(update, ctx):
     if not owner_ok(update): await guard(update); return
-    await update.message.reply_text(stats_msg())
+    await update.message.reply_text(stats_msg(U(update)))
 
 async def cmd_calendar(update, ctx):
     if not owner_ok(update): await guard(update); return
     n = datetime.now(TZ)
-    await update.message.reply_text("📅 التقويم الشهري:", reply_markup=cal_kb(n.year, n.month))
+    await update.message.reply_text("📅 التقويم الشهري:", reply_markup=cal_kb(U(update), n.year, n.month))
 
 async def cmd_report(update, ctx):
     if not owner_ok(update): await guard(update); return
-    await update.message.reply_text(_report("daily"))
+    await update.message.reply_text(_report(U(update), "daily"))
 
 async def cmd_add(update, ctx):
     if not owner_ok(update): await guard(update); return
@@ -614,7 +638,7 @@ async def cmd_add(update, ctx):
         parsed = parse_natural(arg)
         if parsed:
             title, due, rec = parsed
-            i = add_task(title, int(due.timestamp()), rec, "task")
+            i = add_task(U(update), title, int(due.timestamp()), rec, "task")
             await update.message.reply_text(
                 f"تمام ✅ سجلتها!\n📝 {title}\n⏰ {fmt_due(int(due.timestamp()))}\nهنبهك في معادها 👌", reply_markup=MAIN_KB)
             return
@@ -622,6 +646,11 @@ async def cmd_add(update, ctx):
         await update.message.reply_text(f"تمام ✅ «{arg}»\n📅 عايزها امتى؟", reply_markup=date_kb()); return
     ctx.user_data["awaiting"] = "task_name"
     await update.message.reply_text("📝 اكتب اسم المهمة:")
+
+async def cmd_users(update, ctx):
+    if not is_admin(update): await guard(update); return
+    c = db(); n = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]; c.close()
+    await update.message.reply_text(f"👥 عدد المستخدمين: {n}")
 
 async def post_init(app):
     try:
@@ -637,12 +666,13 @@ def main():
         log.info("TASKS_BOT_TOKEN not set: tasks bot disabled"); return
     init_db()
     app = Application.builder().token(TOKEN).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
     for _n, _f in (("help", cmd_help), ("tasks", cmd_tasks), ("add", cmd_add), ("reminders", cmd_reminders),
                    ("goals", cmd_goals), ("calendar", cmd_calendar), ("stats", cmd_stats), ("report", cmd_report)):
         app.add_handler(CommandHandler(_n, _f))
+    app.add_handler(CommandHandler("users", cmd_users))
     app.add_handler(CallbackQueryHandler(on_cb))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     jq = app.job_queue
     jq.run_repeating(tick, interval=45, first=10)
     jq.run_daily(daily_report, time=dtime(hour=21, tzinfo=TZ))
