@@ -171,26 +171,6 @@ def tiktok_supervisor():
 def tasks_supervisor():
     _child_supervisor("TASKS_BOT_TOKEN", "tasks_bot.py", "tasks")
 
-def wa_bridge_supervisor():
-    """جسر واتساب-تيليجرام: عملية node منفصلة متحت السيطرة، بتقرأ متغيراتها من WA_BRIDGE_*."""
-    tok = os.environ.get("WA_BRIDGE_TOKEN", "").strip()
-    owner = os.environ.get("WA_BRIDGE_OWNER_ID", "").strip()
-    uri = os.environ.get("WA_BRIDGE_MONGODB_URI", "").strip()
-    if not (tok and owner and uri):
-        log.info("WA_BRIDGE_TOKEN/WA_BRIDGE_OWNER_ID/WA_BRIDGE_MONGODB_URI مش مظبوطين: جسر الواتساب متوقف")
-        return
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wa-bridge", "index.js")
-    env = dict(os.environ, TELEGRAM_BOT_TOKEN=tok, OWNER_TELEGRAM_ID=owner, MONGODB_URI=uri, NODE_ENV="production")
-    while True:
-        try:
-            p = subprocess.Popen(["node", script], env=env, cwd=os.path.dirname(script))
-            log.info("wa-bridge started pid=%s", p.pid)
-            p.wait()
-            log.info("wa-bridge exited rc=%s, restarting in 10s", p.returncode)
-        except Exception as e:
-            log.info("wa-bridge spawn error: %s", e)
-        time.sleep(10)
-
 def ping_loop():
     url = os.environ.get("RENDER_EXTERNAL_URL")
     while url:
@@ -208,7 +188,6 @@ if __name__ == "__main__":
     if git_ok: threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=tiktok_supervisor, daemon=True).start()
     threading.Thread(target=tasks_supervisor, daemon=True).start()
-    threading.Thread(target=wa_bridge_supervisor, daemon=True).start()
     here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
     try:
         runpy.run_path(os.path.join(here, "bot.py"), run_name="__main__")

@@ -2,5 +2,3 @@ env.txt
 .env
 *.db
 __pycache__/
-wa-bridge/node_modules/
-wa-bridge/sessions_local/
