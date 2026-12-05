@@ -10,6 +10,7 @@ log = logging.getLogger("wrapper"); logging.basicConfig(level=logging.INFO, form
 logging.getLogger("httpx").setLevel(logging.WARNING)  # keep bot tokens out of request logs
 DB = os.environ.setdefault("DB_PATH", "/tmp/bot.db")
 DB2 = os.environ.setdefault("TASKS_DB_PATH", "/tmp/tasks.db")
+GAME_JSON = os.environ.setdefault("GAME_JSON_PATH", "/tmp/game_data.json")
 REPO = os.environ.get("BACKUP_REPO", "")          # e.g. git@github.com:iddd8789/islamic-bot-data.git
 KEY = os.environ.get("BACKUP_SSH_KEY", "")
 WD = "/tmp/data"; last_hash = None
@@ -36,6 +37,9 @@ def restore():
     src2 = os.path.join(WD, "tasks.db")
     if os.path.exists(src2) and not os.path.exists(DB2):
         shutil.copy(src2, DB2); log.info("restored tasks.db (%d bytes)", os.path.getsize(src2))
+    src3 = os.path.join(WD, "game_data.json")
+    if os.path.exists(src3) and not os.path.exists(GAME_JSON):
+        shutil.copy(src3, GAME_JSON); log.info("restored game_data.json")
 
 def backup():
     global last_hash
@@ -48,6 +52,11 @@ def backup():
         src = sqlite3.connect(dbp); dst = sqlite3.connect(tmp); src.backup(dst); dst.close(); src.close()
         hsh.update(open(tmp, "rb").read())
         os.replace(tmp, os.path.join(WD, name)); added.append(name)
+    if os.path.exists(GAME_JSON):
+        tmp = os.path.join(WD, "game_data.json.tmp")
+        shutil.copy(GAME_JSON, tmp)
+        hsh.update(open(tmp, "rb").read())
+        os.replace(tmp, os.path.join(WD, "game_data.json")); added.append("game_data.json")
     h = hsh.hexdigest()
     if h == last_hash: return
     sh("git", "-C", WD, "add", *added)
@@ -171,6 +180,26 @@ def tiktok_supervisor():
 def tasks_supervisor():
     _child_supervisor("TASKS_BOT_TOKEN", "tasks_bot.py", "tasks")
 
+def game_supervisor():
+    tok = os.environ.get("GAME_BOT_TOKEN", "").strip()
+    oid = os.environ.get("GAME_OWNER_ID", "").strip()
+    if not tok or not oid:
+        log.info("GAME_BOT_TOKEN/GAME_OWNER_ID not set: game bot disabled")
+        return
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game", "bot.py")
+    env = dict(os.environ)
+    env["BOT_TOKEN"] = tok
+    env["OWNER_ID"] = oid
+    while True:
+        try:
+            p = subprocess.Popen([sys.executable, "-u", script], env=env, cwd="/tmp")
+            log.info("game bot started pid=%s", p.pid)
+            p.wait()
+            log.info("game bot exited rc=%s, restarting in 10s", p.returncode)
+        except Exception as e:
+            log.info("game bot spawn error: %s", e)
+        time.sleep(10)
+
 def ping_loop():
     url = os.environ.get("RENDER_EXTERNAL_URL")
     while url:
@@ -188,6 +217,7 @@ if __name__ == "__main__":
     if git_ok: threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=tiktok_supervisor, daemon=True).start()
     threading.Thread(target=tasks_supervisor, daemon=True).start()
+    threading.Thread(target=game_supervisor, daemon=True).start()
     here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
     try:
         runpy.run_path(os.path.join(here, "bot.py"), run_name="__main__")
