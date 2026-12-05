@@ -200,6 +200,9 @@ def game_supervisor():
             log.info("game bot spawn error: %s", e)
         time.sleep(10)
 
+def quran_supervisor():
+    _child_supervisor("BOT_TOKEN", "bot.py", "quran")
+
 def ping_loop():
     url = os.environ.get("RENDER_EXTERNAL_URL")
     while url:
@@ -218,10 +221,6 @@ if __name__ == "__main__":
     threading.Thread(target=tiktok_supervisor, daemon=True).start()
     threading.Thread(target=tasks_supervisor, daemon=True).start()
     threading.Thread(target=game_supervisor, daemon=True).start()
-    here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
-    try:
-        runpy.run_path(os.path.join(here, "bot.py"), run_name="__main__")
-    finally:
-        if git_ok:
-            try: backup()
-            except Exception as e: log.info("final backup error: %s", e)
+    threading.Thread(target=quran_supervisor, daemon=True).start()
+    while True:
+        time.sleep(3600)
