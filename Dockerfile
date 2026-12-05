@@ -4,5 +4,4 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY bot.py seed.py start.py tiktok_bot.py tasks_bot.py ./
-COPY game ./game
 CMD ["python", "-u", "start.py"]
